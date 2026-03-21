@@ -6,27 +6,27 @@ import numpy as np
 
 from outdoor.yolo_detection import detect_objects
 from utils.direction import get_direction
-from utils.speech import speak
 
 app = Flask(__name__, template_folder="templates")
 
 # Laptop camera (optional)
 cap = cv2.VideoCapture(0)
 
-# Speech control
+# Speech control (for laptop only)
 last_spoken_time = 0
 speech_delay = 3
 last_message = ""
 
 
-# 🔊 Non-blocking speech
+# 🔊 Non-blocking speech (Laptop only)
 def speak_async(msg):
+    """Server-side laptop TTS"""
+    from utils.speech import speak
     threading.Thread(target=speak, args=(msg,)).start()
 
 
 # 🔥 Shared detection logic
 def process_logic(objects, frame):
-
     message_parts = []
     path_blocked = False
 
@@ -36,7 +36,6 @@ def process_logic(objects, frame):
     for obj in objects:
         label = obj["label"]
         x1, y1, x2, y2 = obj["box"]
-
         area = (x2 - x1) * (y2 - y1)
 
         if area > 50000:
@@ -67,7 +66,6 @@ def process_logic(objects, frame):
 
 # 🔴 Laptop camera stream
 def generate_frames():
-
     global last_spoken_time, last_message
 
     while True:
@@ -76,11 +74,10 @@ def generate_frames():
             break
 
         objects = detect_objects(frame)
-
         message = process_logic(objects, frame)
-
         current_time = time.time()
 
+        # Only speak on laptop
         if message != last_message and current_time - last_spoken_time > speech_delay:
             speak_async(message)
             last_spoken_time = current_time
@@ -92,10 +89,10 @@ def generate_frames():
             cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
 
         ret, buffer = cv2.imencode('.jpg', frame)
-        frame = buffer.tobytes()
+        frame_bytes = buffer.tobytes()
 
         yield (b'--frame\r\n'
-               b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
+               b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
 
 
 # 🔥 Routes
@@ -114,29 +111,30 @@ def video():
 # 🔥 Mobile camera detection API
 @app.route('/detect', methods=['POST'])
 def detect():
-
+    """
+    Mobile sends a frame. Server returns text only.
+    Mobile will speak this text using browser TTS.
+    """
     if 'image' not in request.files:
-        return "No image received"
+        return "No image received", 400
 
     file = request.files['image']
-
     file_bytes = np.frombuffer(file.read(), np.uint8)
     frame = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
 
     if frame is None:
-        return "Frame error"
+        return "Frame error", 400
 
     objects = detect_objects(frame)
-
     message = process_logic(objects, frame)
 
-    speak_async(message)
+    # Remove server-side TTS for mobile
+    # speak_async(message)
 
     return message
 
 
-# 🔥 Serve CSS & JS from templates
-
+# 🔥 Serve CSS & JS
 @app.route('/style.css')
 def style():
     return send_from_directory("templates", "style.css")
@@ -148,6 +146,5 @@ def script():
 
 
 # 🔥 Run server
-
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=False)
