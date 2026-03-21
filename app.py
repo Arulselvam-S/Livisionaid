@@ -1,15 +1,16 @@
-from flask import Flask, render_template, Response
+from flask import Flask, render_template, Response, request, send_from_directory
 import cv2
 import time
 import threading
+import numpy as np
 
 from outdoor.yolo_detection import detect_objects
 from utils.direction import get_direction
 from utils.speech import speak
 
-app = Flask(__name__)
+app = Flask(__name__, template_folder="templates")
 
-# Camera
+# Laptop camera (optional)
 cap = cv2.VideoCapture(0)
 
 # Speech control
@@ -23,7 +24,50 @@ def speak_async(msg):
     threading.Thread(target=speak, args=(msg,)).start()
 
 
+# 🔥 Shared detection logic
+def process_logic(objects, frame):
+
+    message_parts = []
+    path_blocked = False
+
+    # limit objects
+    objects = objects[:5]
+
+    for obj in objects:
+        label = obj["label"]
+        x1, y1, x2, y2 = obj["box"]
+
+        area = (x2 - x1) * (y2 - y1)
+
+        if area > 50000:
+            distance = "very close"
+        elif area > 20000:
+            distance = "near"
+        else:
+            distance = "far"
+
+        direction = get_direction(obj["box"], frame.shape[1])
+
+        # path blocking
+        if direction == "ahead" and area > 20000:
+            path_blocked = True
+
+        # danger vehicles
+        if label in ["car", "bus"] and distance == "very close":
+            return f"Danger! {label} very close {direction}"
+
+        phrase = f"{label} {distance} {direction}"
+        message_parts.append(phrase)
+
+    if path_blocked:
+        return "Warning! Obstacle ahead. " + ", ".join(message_parts[:2])
+
+    return ", ".join(message_parts[:3]) if message_parts else "Path is clear"
+
+
+# 🔴 Laptop camera stream
 def generate_frames():
+
     global last_spoken_time, last_message
 
     while True:
@@ -33,76 +77,28 @@ def generate_frames():
 
         objects = detect_objects(frame)
 
-        message_parts = []
-        path_blocked = False
-        message = "Scanning..."
+        message = process_logic(objects, frame)
 
-        # 🔥 Limit objects (avoid overload)
-        objects = objects[:5]
-
-        for obj in objects:
-            label = obj["label"]
-            x1, y1, x2, y2 = obj["box"]
-
-            # 🔹 Distance using box area
-            area = (x2 - x1) * (y2 - y1)
-
-            if area > 50000:
-                distance = "very close"
-            elif area > 20000:
-                distance = "near"
-            else:
-                distance = "far"
-
-            direction = get_direction(obj["box"], frame.shape[1])
-
-            # 🔹 Path blocking detection
-            if direction == "ahead" and area > 20000:
-                path_blocked = True
-
-            # 🔹 Danger detection (vehicles)
-            if label in ["car", "bus"] and distance == "very close":
-                message = f"Danger! {label} very close {direction}"
-                message_parts = []
-                break
-
-            # 🔹 Build short phrases
-            if distance == "very close":
-                phrase = f"{label} very close {direction}"
-            elif distance == "near":
-                phrase = f"{label} near {direction}"
-            else:
-                phrase = f"{label} far {direction}"
-
-            message_parts.append(phrase)
-
-        # 🔹 Final message logic
-        if message.startswith("Danger"):
-            pass
-        elif path_blocked:
-            message = "Warning! Obstacle ahead. " + ", ".join(message_parts[:2])
-        else:
-            message = ", ".join(message_parts[:3]) if message_parts else "Path is clear"
-
-        # 🔹 Controlled speech (no repetition)
         current_time = time.time()
+
         if message != last_message and current_time - last_spoken_time > speech_delay:
             speak_async(message)
             last_spoken_time = current_time
             last_message = message
 
-        # 🔹 Draw bounding boxes
+        # draw boxes
         for obj in objects:
             x1, y1, x2, y2 = obj["box"]
             cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
 
-        # Encode frame
         ret, buffer = cv2.imencode('.jpg', frame)
         frame = buffer.tobytes()
 
         yield (b'--frame\r\n'
                b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
 
+
+# 🔥 Routes
 
 @app.route('/')
 def index():
@@ -115,5 +111,43 @@ def video():
                     mimetype='multipart/x-mixed-replace; boundary=frame')
 
 
+# 🔥 Mobile camera detection API
+@app.route('/detect', methods=['POST'])
+def detect():
+
+    if 'image' not in request.files:
+        return "No image received"
+
+    file = request.files['image']
+
+    file_bytes = np.frombuffer(file.read(), np.uint8)
+    frame = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
+
+    if frame is None:
+        return "Frame error"
+
+    objects = detect_objects(frame)
+
+    message = process_logic(objects, frame)
+
+    speak_async(message)
+
+    return message
+
+
+# 🔥 Serve CSS & JS from templates
+
+@app.route('/style.css')
+def style():
+    return send_from_directory("templates", "style.css")
+
+
+@app.route('/script.js')
+def script():
+    return send_from_directory("templates", "script.js")
+
+
+# 🔥 Run server
+
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run(host="0.0.0.0", port=5000, debug=False)
