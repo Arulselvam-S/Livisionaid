@@ -1,27 +1,20 @@
-import pyttsx3
-import time
+from gtts import gTTS
+import pygame
+import os
 
-last_message = ""
-last_time = 0
+pygame.mixer.init()
 
-def speak(message):
+FILENAME = "temp_voice.mp3"
 
-    global last_message
-    global last_time
+def speak(text):
+    tts = gTTS(text=text, lang="en")
+    tts.save(FILENAME)
 
-    current_time = time.time()
+    pygame.mixer.music.load(FILENAME)
+    pygame.mixer.music.play()
 
-    # avoid repeating same message quickly
-    if message == last_message and (current_time - last_time) < 3:
-        return
+    while pygame.mixer.music.get_busy():
+        continue
 
-    last_message = message
-    last_time = current_time
-
-    engine = pyttsx3.init()
-    engine.setProperty('rate', 150)
-    engine.setProperty('volume', 1.0)
-
-    engine.say(message)
-    engine.runAndWait()
-    engine.stop()
+    pygame.mixer.music.unload()
+    os.remove(FILENAME)
