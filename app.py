@@ -3,60 +3,81 @@ import cv2
 import time
 import threading
 import numpy as np
+from collections import deque
 
 from outdoor.yolo_detection import detect_objects
 from utils.direction import get_direction
+from utils.speech import speak  # Laptop TTS
 
 app = Flask(__name__, template_folder="templates")
 
 # Laptop camera (optional)
 cap = cv2.VideoCapture(0)
 
-# Speech control (for laptop only)
+# 🔊 TTS and detection control
 last_spoken_time = 0
 speech_delay = 3
 last_message = ""
 
+# Detection aggregation
+FRAME_HISTORY = 3
+detection_history = deque(maxlen=FRAME_HISTORY)
+CONFIDENCE_THRESHOLD = 0.5
 
-# 🔊 Non-blocking speech (Laptop only)
+
+# -------------------------------
+# Laptop TTS (non-blocking)
+# -------------------------------
 def speak_async(msg):
-    """Server-side laptop TTS"""
-    from utils.speech import speak
+    """Server-side TTS for laptop"""
     threading.Thread(target=speak, args=(msg,)).start()
 
 
-# 🔥 Shared detection logic
+# -------------------------------
+# Detection logic with aggregation
+# -------------------------------
 def process_logic(objects, frame):
+    global detection_history
+
+    # Filter objects by confidence
+    objects = [obj for obj in objects if obj.get("confidence", 1) >= CONFIDENCE_THRESHOLD]
+
+    detection_history.append(objects)
+
+    # Aggregate: keep only objects seen in multiple frames
+    aggregated_counts = {}
+    for frame_objs in detection_history:
+        for obj in frame_objs:
+            aggregated_counts[obj["label"]] = aggregated_counts.get(obj["label"], 0) + 1
+
+    # Stable objects
+    stable_objects = [obj for obj in objects if aggregated_counts[obj["label"]] >= (FRAME_HISTORY // 2 + 1)]
+
+    # Build message
     message_parts = []
     path_blocked = False
 
-    # limit objects
-    objects = objects[:5]
-
-    for obj in objects:
+    for obj in stable_objects[:5]:
         label = obj["label"]
         x1, y1, x2, y2 = obj["box"]
-        area = (x2 - x1) * (y2 - y1)
 
+        area = (x2 - x1) * (y2 - y1)
+        distance = "far"
         if area > 50000:
             distance = "very close"
         elif area > 20000:
             distance = "near"
-        else:
-            distance = "far"
 
         direction = get_direction(obj["box"], frame.shape[1])
 
-        # path blocking
         if direction == "ahead" and area > 20000:
             path_blocked = True
 
-        # danger vehicles
+        # Immediate danger warning
         if label in ["car", "bus"] and distance == "very close":
             return f"Danger! {label} very close {direction}"
 
-        phrase = f"{label} {distance} {direction}"
-        message_parts.append(phrase)
+        message_parts.append(f"{label} {distance} {direction}")
 
     if path_blocked:
         return "Warning! Obstacle ahead. " + ", ".join(message_parts[:2])
@@ -64,7 +85,9 @@ def process_logic(objects, frame):
     return ", ".join(message_parts[:3]) if message_parts else "Path is clear"
 
 
-# 🔴 Laptop camera stream
+# -------------------------------
+# Laptop camera streaming
+# -------------------------------
 def generate_frames():
     global last_spoken_time, last_message
 
@@ -75,15 +98,15 @@ def generate_frames():
 
         objects = detect_objects(frame)
         message = process_logic(objects, frame)
-        current_time = time.time()
 
-        # Only speak on laptop
+        # Laptop TTS
+        current_time = time.time()
         if message != last_message and current_time - last_spoken_time > speech_delay:
             speak_async(message)
             last_spoken_time = current_time
             last_message = message
 
-        # draw boxes
+        # Draw boxes
         for obj in objects:
             x1, y1, x2, y2 = obj["box"]
             cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
@@ -95,8 +118,9 @@ def generate_frames():
                b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
 
 
-# 🔥 Routes
-
+# -------------------------------
+# Routes
+# -------------------------------
 @app.route('/')
 def index():
     return render_template('index.html')
@@ -108,13 +132,9 @@ def video():
                     mimetype='multipart/x-mixed-replace; boundary=frame')
 
 
-# 🔥 Mobile camera detection API
+# Mobile detection API
 @app.route('/detect', methods=['POST'])
 def detect():
-    """
-    Mobile sends a frame. Server returns text only.
-    Mobile will speak this text using browser TTS.
-    """
     if 'image' not in request.files:
         return "No image received", 400
 
@@ -128,13 +148,11 @@ def detect():
     objects = detect_objects(frame)
     message = process_logic(objects, frame)
 
-    # Remove server-side TTS for mobile
-    # speak_async(message)
-
+    # No server-side TTS for mobile; browser handles it
     return message
 
 
-# 🔥 Serve CSS & JS
+# Serve static CSS & JS
 @app.route('/style.css')
 def style():
     return send_from_directory("templates", "style.css")
@@ -145,6 +163,8 @@ def script():
     return send_from_directory("templates", "script.js")
 
 
-# 🔥 Run server
+# -------------------------------
+# Run server
+# -------------------------------
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=False)
